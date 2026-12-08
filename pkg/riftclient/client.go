@@ -74,6 +74,10 @@ type Client struct {
 	paceLock sync.Mutex
 	nextSlot time.Time
 
+	// refreshLock serializes refreshes: refresh tokens rotate, so two concurrent refreshes with the
+	// same token would have the second one rejected (and may get the session revoked).
+	refreshLock sync.Mutex
+
 	lock         sync.Mutex
 	accessToken  string
 	refreshToken string
@@ -115,11 +119,14 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any, opt
 		if err := c.pace(ctx); err != nil {
 			return err
 		}
+		usedAccess, _ := c.Tokens()
 		err := c.doOnce(ctx, method, path, body, out, opts)
 		if errors.Is(err, ErrUnauthorized) && !opts.noAuth && !refreshed {
 			refreshed = true
-			if rerr := c.Refresh(ctx); rerr != nil {
-				return errors.Join(err, rerr)
+			if rerr := c.refreshFrom(ctx, usedAccess); rerr != nil {
+				// Only the refresh's own error decides whether the login is dead: a 5xx or
+				// network error from /auth/refresh is transient, not bad credentials.
+				return fmt.Errorf("%s %s: HTTP 401, then %w", method, path, rerr)
 			}
 			continue
 		}
@@ -233,13 +240,30 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body, out any,
 }
 
 func (c *Client) ensureFresh(ctx context.Context) error {
-	c.lock.Lock()
-	expiry := c.accessExpiry
-	c.lock.Unlock()
-	if !expiry.IsZero() && time.Until(expiry) < time.Minute {
-		return c.Refresh(ctx)
+	if c.needsRefresh() {
+		c.refreshLock.Lock()
+		defer c.refreshLock.Unlock()
+		if c.needsRefresh() { // another request may have refreshed while we waited
+			return c.refreshLocked(ctx)
+		}
 	}
 	return nil
+}
+
+func (c *Client) needsRefresh() bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return !c.accessExpiry.IsZero() && time.Until(c.accessExpiry) < time.Minute
+}
+
+// refreshFrom refreshes after usedAccess was rejected, unless another request already replaced it.
+func (c *Client) refreshFrom(ctx context.Context, usedAccess string) error {
+	c.refreshLock.Lock()
+	defer c.refreshLock.Unlock()
+	if access, _ := c.Tokens(); access != usedAccess {
+		return nil
+	}
+	return c.refreshLocked(ctx)
 }
 
 // Login does a plain password login (POST /auth/login). This gives tokens but no keys;
@@ -353,7 +377,14 @@ func (c *Client) CancelTrustedLogin(ctx context.Context, sess *TrustedLoginSessi
 }
 
 // Refresh exchanges the refresh token for new tokens. Refresh tokens rotate.
+// The error wraps ErrUnauthorized only if Rift rejected the refresh token itself.
 func (c *Client) Refresh(ctx context.Context) error {
+	c.refreshLock.Lock()
+	defer c.refreshLock.Unlock()
+	return c.refreshLocked(ctx)
+}
+
+func (c *Client) refreshLocked(ctx context.Context) error {
 	_, refresh := c.Tokens()
 	if refresh == "" {
 		return ErrUnauthorized
